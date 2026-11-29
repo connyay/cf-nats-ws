@@ -671,26 +671,80 @@ fn redact_url(url: &str) -> String {
     base.to_string()
 }
 
+/// A one-shot `setTimeout` that is cancelled when dropped.
+///
+/// The timer deliberately does not go through `JsFuture`: a `JsFuture` keeps
+/// its Rust callbacks alive until the promise settles, so a timer promise that
+/// never settles (the invocation ended first) would leak them for the lifetime
+/// of the isolate. Here the callback is owned by this struct, and dropping it
+/// clears the JS timer and frees the callback immediately.
+struct Timeout {
+    id: wasm_bindgen::JsValue,
+    fired: oneshot::Receiver<()>,
+    // Must outlive the JS timer; dropped only after `clearTimeout` in `Drop`.
+    _callback: wasm_bindgen::closure::Closure<dyn FnMut()>,
+}
+
+impl Timeout {
+    fn new(timeout_ms: i32) -> Self {
+        let (tx, fired) = oneshot::channel();
+        // Sending on a oneshot cannot leave shared state inconsistent if it
+        // unwinds, so asserting unwind safety is sound (required by
+        // `Closure::once` under panic=unwind builds).
+        let tx = std::panic::AssertUnwindSafe(tx);
+        let callback = wasm_bindgen::closure::Closure::once(move || {
+            // Rebind so the closure captures the whole wrapper, not just `tx.0`.
+            let tx = tx;
+            let _ = tx.0.send(());
+        });
+        let id = global_fn("setTimeout")
+            .call2(
+                &wasm_bindgen::JsValue::NULL,
+                callback.as_ref(),
+                &wasm_bindgen::JsValue::from(timeout_ms),
+            )
+            .unwrap_or(wasm_bindgen::JsValue::UNDEFINED);
+        Self {
+            id,
+            fired,
+            _callback: callback,
+        }
+    }
+}
+
+impl std::future::Future for Timeout {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        std::pin::Pin::new(&mut self.fired).poll(cx).map(|_| ())
+    }
+}
+
+impl Drop for Timeout {
+    fn drop(&mut self) {
+        // Harmless if the timer already fired.
+        let _ = global_fn("clearTimeout").call1(&wasm_bindgen::JsValue::NULL, &self.id);
+    }
+}
+
+fn global_fn(name: &str) -> js_sys::Function {
+    js_sys::Reflect::get(&js_sys::global(), &name.into())
+        .unwrap()
+        .into()
+}
+
 /// Race a future against a WASM setTimeout. Returns Err(Timeout) if the timer fires first.
+/// The timer is cancelled as soon as the race is decided or the returned future is dropped.
 pub(crate) async fn wasm_timeout<F: std::future::Future + Unpin>(
     timeout_ms: i32,
     future: F,
 ) -> Result<F::Output> {
     use futures::future::{Either, select};
 
-    let timeout = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::new(&mut |resolve, _| {
-        let global = js_sys::global();
-        let set_timeout: js_sys::Function = js_sys::Reflect::get(&global, &"setTimeout".into())
-            .unwrap()
-            .into();
-        let _ = set_timeout.call2(
-            &wasm_bindgen::JsValue::NULL,
-            &resolve,
-            &wasm_bindgen::JsValue::from(timeout_ms),
-        );
-    }));
-
-    match select(std::pin::pin!(future), std::pin::pin!(timeout)).await {
+    match select(future, Timeout::new(timeout_ms)).await {
         Either::Left((result, _)) => Ok(result),
         Either::Right(_) => Err(NatsError::Timeout),
     }

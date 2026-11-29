@@ -17,7 +17,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-cf-nats-ws = "0.1"
+cf-nats-ws = "0.5"
 ```
 
 ## Usage
