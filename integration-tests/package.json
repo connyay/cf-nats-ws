@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:worker": "cd test-worker && cargo install -q worker-build@^0.9 && worker-build --release --panic-unwind",
+    "build:worker": "cd test-worker && cargo install -q worker-build@^0.10 && worker-build --release --panic-unwind",
     "pretest": "npm run build:worker",
     "test": "NODE_OPTIONS='--experimental-vm-modules' vitest run",
     "test:watch": "NODE_OPTIONS='--experimental-vm-modules' vitest",

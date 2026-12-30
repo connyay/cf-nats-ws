@@ -1,5 +1,5 @@
 import { Miniflare } from "miniflare";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
@@ -8,6 +8,17 @@ const buildDir = resolve(__dirname, "../test-worker/build");
 
 const NATS_WS_URL = process.env.NATS_WS_URL ?? "ws://localhost:8443";
 const NATS_TOKEN = process.env.NATS_TOKEN ?? "dev-nats-token";
+
+// worker-build emits an unbundled module graph, and the snippet directories have
+// hashed names, so collect the JS modules rather than listing them.
+const jsModules = Object.fromEntries(
+  readdirSync(buildDir, { recursive: true, encoding: "utf8" })
+    .filter((path) => path.endsWith(".js"))
+    .map((path) => [
+      path,
+      { type: "esm" as const, contents: readFileSync(resolve(buildDir, path), "utf8") },
+    ]),
+);
 
 const mf_instance = new Miniflare({
   workers: [
@@ -18,10 +29,7 @@ const mf_instance = new Miniflare({
         manifest: {
           mainModule: "index.js",
           modules: {
-            "index.js": {
-              type: "esm",
-              contents: readFileSync(resolve(buildDir, "index.js"), "utf8"),
-            },
+            ...jsModules,
             "index_bg.wasm": {
               type: "wasm",
               contents: new Uint8Array(readFileSync(resolve(buildDir, "index_bg.wasm"))),
