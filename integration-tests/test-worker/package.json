@@ -3,7 +3,7 @@
   "private": true,
   "main": "build/index.js",
   "scripts": {
-    "build": "cargo install -q worker-build@^0.9 && worker-build --release --panic-unwind"
+    "build": "cargo install -q worker-build@^0.10 && worker-build --release --panic-unwind"
   },
   "dependencies": {
     "wrangler": "^4.164.0"
