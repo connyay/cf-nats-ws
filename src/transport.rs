@@ -1,16 +1,22 @@
 use crate::error::{NatsError, Result};
 use futures::StreamExt;
 use futures::channel::mpsc;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use worker::{WebSocket, WebsocketEvent, console_error};
 
+mod outbox;
 mod tcp;
 
+use outbox::Outbox;
 pub use tcp::TcpTransport;
+
+/// Queued commands are sent once they reach this size, so batching never makes
+/// a WebSocket message larger than this unless a single command already is.
+const MAX_BATCH_SIZE: usize = 64 * 1024;
 
 /// The connection a client runs over. NATS is a byte stream either way:
 /// WebSocket message boundaries carry no meaning.
@@ -52,7 +58,7 @@ impl Transport {
 pub struct WsTransport {
     ws: Arc<WebSocket>,
     receiver: Rc<RefCell<mpsc::UnboundedReceiver<Vec<u8>>>>,
-    closed_locally: Rc<Cell<bool>>,
+    outbox: Rc<Outbox>,
 }
 
 impl WsTransport {
@@ -86,8 +92,8 @@ impl WsTransport {
         // Create a channel for messages
         let (tx, rx) = mpsc::unbounded();
 
-        let closed_locally = Rc::new(Cell::new(false));
-        let closed_locally_events = closed_locally.clone();
+        let outbox = Rc::new(Outbox::default());
+        let outbox_events = outbox.clone();
 
         // Set up event handler BEFORE accepting connection
         worker::wasm_bindgen_futures::spawn_local(async move {
@@ -118,7 +124,7 @@ impl WsTransport {
                         }
                     },
                     Ok(WebsocketEvent::Close(e)) => {
-                        if closed_locally_events.get() {
+                        if outbox_events.is_closed() {
                             debug_log!("WsTransport: WebSocket closed: {:?}", e);
                         } else {
                             console_error!("WsTransport: WebSocket closed: {:?}", e);
@@ -131,26 +137,37 @@ impl WsTransport {
                     }
                 }
             }
+            outbox_events.fail("connection closed by server");
             debug_log!("WsTransport: Event handler exiting");
         });
+
+        // Deliver messages as ArrayBuffer. Compatibility dates from 2026-03-17
+        // default to Blob, which takes an extra async read per message.
+        let raw: &web_sys::WebSocket = (*ws).as_ref();
+        raw.set_binary_type(web_sys::BinaryType::Arraybuffer);
 
         // NOW accept the connection
         ws.accept()
             .map_err(|e| NatsError::WebSocket(format!("Failed to accept connection: {e}")))?;
         debug_log!("WsTransport: Connection accepted");
 
+        worker::wasm_bindgen_futures::spawn_local(write_loop(ws.clone(), outbox.clone()));
+
         Ok(Self {
             ws,
             receiver: Rc::new(RefCell::new(rx)),
-            closed_locally,
+            outbox,
         })
     }
 
+    /// Queue bytes for the writer task. Everything queued before the task next
+    /// runs goes out together.
     pub fn send(&self, data: &[u8]) -> Result<()> {
         debug_log!("WsTransport: Sending {} bytes", data.len());
-        self.ws
-            .send_with_bytes(data)
-            .map_err(|e| NatsError::WebSocket(format!("Send failed: {e}")))
+        if self.outbox.len() + data.len() > MAX_BATCH_SIZE {
+            send_batch(&self.ws, &self.outbox.take())?;
+        }
+        self.outbox.push(data)
     }
 
     #[allow(clippy::await_holding_refcell_ref)]
@@ -165,19 +182,23 @@ impl WsTransport {
     }
 
     pub fn close(&self) -> Result<()> {
-        if self.closed_locally.replace(true) {
+        if self.is_closed() {
             return Ok(());
         }
         debug_log!("WsTransport: Closing WebSocket");
+        // Don't leave this to the writer task: messages can't follow the close.
+        let unsent = send_batch(&self.ws, &self.outbox.take());
+        self.outbox.close();
         self.ws
             .close::<String>(None, None)
-            .map_err(|e| NatsError::WebSocket(format!("Close failed: {e}")))
+            .map_err(|e| NatsError::WebSocket(format!("Close failed: {e}")))?;
+        unsent
     }
 
     /// Whether close() has been called locally. A close initiated by the
     /// server is not reflected here.
     pub fn is_closed(&self) -> bool {
-        self.closed_locally.get()
+        self.outbox.is_closed()
     }
 }
 
@@ -187,6 +208,23 @@ impl Drop for WsTransport {
         // keeping the WebSocket (and the Worker invocation) alive.
         let _ = self.close();
     }
+}
+
+async fn write_loop(ws: Arc<WebSocket>, outbox: Rc<Outbox>) {
+    while let Some(batch) = outbox.next_batch().await {
+        if let Err(e) = send_batch(&ws, &batch) {
+            console_error!("WsTransport: {}", e);
+            outbox.fail(&e.to_string());
+        }
+    }
+}
+
+fn send_batch(ws: &WebSocket, batch: &[u8]) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    ws.send_with_bytes(batch)
+        .map_err(|e| NatsError::WebSocket(format!("Send failed: {e}")))
 }
 
 async fn message_data(msg: &worker::MessageEvent) -> Result<Option<Vec<u8>>> {

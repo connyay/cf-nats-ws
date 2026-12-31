@@ -30,7 +30,7 @@ const mf_instance = new Miniflare({
     {
       config: {
         name: "test-worker",
-        compatibilityDate: "2024-08-31",
+        compatibilityDate: "2026-11-01",
         manifest: {
           mainModule: "index.js",
           modules: {

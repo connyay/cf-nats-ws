@@ -172,6 +172,26 @@ describe("kv advanced", () => {
     await jsm.streams.delete(`KV_${bucket}`);
   });
 
+  it("kv keys is empty for an empty bucket", async () => {
+    const bucket = uniqueName("kvkeysempty");
+    await jsm.streams.add({ name: `KV_${bucket}`, subjects: [`$KV.${bucket}.>`] });
+
+    const res = await workerFetch("kv/keys", { method: "POST", body: { bucket } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ keys: [] });
+
+    // Cleanup
+    await jsm.streams.delete(`KV_${bucket}`);
+  });
+
+  it("kv keys fails for a missing bucket", async () => {
+    const res = await workerFetch("kv/keys", {
+      method: "POST",
+      body: { bucket: uniqueName("kvkeysmissing") },
+    });
+    expect(res.status).toBe(500);
+  });
+
   it("kv keys excludes deleted keys", async () => {
     const bucket = uniqueName("kvkeysdel");
 

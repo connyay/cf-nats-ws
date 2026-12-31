@@ -43,7 +43,7 @@ let client = NatsClient::connect("tcp+tls://nats.example.com:4222").await?;
 let client = NatsClient::connect("tcp://nats.example.com:4222").await?;
 ```
 
-TCP suits servers without a WebSocket listener and publish-heavy Workers. It combines everything published between awaits into one write, so publishing many small messages takes far less CPU than over a WebSocket, which sends a frame for each. Connecting takes the same number of network round trips either way, and receiving performs about the same. See the [benchmark](integration-tests/README.md#benchmark).
+TCP suits servers without a WebSocket listener. It also takes about half the CPU to publish payloads of 1KB and up, since WebSocket messages have to be masked. Connecting takes the same number of network round trips either way, and small publishes and receiving perform about the same. See the [benchmark](integration-tests/README.md#benchmark).
 
 For servers with `handshake_first` enabled, open the socket with `secureTransport: "on"` and pass it to `NatsClient::from_socket`.
 
@@ -61,7 +61,12 @@ use cf_nats_ws::Headers;
 let mut headers = Headers::new();
 headers.set("Content-Type", "application/json");
 client.publish_with_headers("subject", &headers, b"{}")?;
+
+// Wait until the server has received everything published so far
+client.flush().await?;
 ```
+
+Publishing queues the message, and everything queued between awaits is sent together. `publish` returning `Ok` doesn't mean the message was sent, so use `flush` when you need to know.
 
 ### Subscribing
 
@@ -217,6 +222,7 @@ match client.request("subject", b"data").await {
 - No reconnection logic (designed for serverless, stateless workers)
 - No cluster failover (single connection only)
 - No NKey signature generation (auth_token, JWT, or user/pass only)
+- NATS sends a WebSocket client everything it has pending as one message, and Workers closes the connection if a message is over 32 MiB. A subscriber that can fall that far behind should use TCP
 - Deployed Workers can't open TCP sockets to Cloudflare IP ranges, `localhost`, or private IPs, so a server proxied by Cloudflare needs the WebSocket transport
 
 ## License

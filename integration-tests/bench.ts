@@ -16,8 +16,9 @@ type Transport = keyof typeof urls;
 
 const rounds = Number(process.env.BENCH_ROUNDS ?? 9);
 
-// Counts keep each batch well above the clock's 1ms resolution, and below the
-// 64MB NATS buffers before it drops a slow consumer.
+// Counts keep each batch well above the clock's 1ms resolution. Subscriptions
+// stay below 32MB: NATS sends a WebSocket client everything it has pending as one
+// message, and Workers closes the connection if a message is larger than that.
 const scenarios = [
   { name: "connect", path: "connect", count: 200 },
   { name: "ping", path: "ping", count: 2000 },
@@ -28,7 +29,7 @@ const scenarios = [
   { name: "publish 64KB", path: "publish", count: 800, size: 65_536 },
   { name: "subscribe 16B", path: "subscribe", count: 200_000, size: 16 },
   { name: "subscribe 1KB", path: "subscribe", count: 50_000, size: 1024 },
-  { name: "subscribe 64KB", path: "subscribe", count: 800, size: 65_536 },
+  { name: "subscribe 64KB", path: "subscribe", count: 400, size: 65_536 },
 ];
 
 const nc = await connect({

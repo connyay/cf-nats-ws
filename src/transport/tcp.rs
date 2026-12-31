@@ -1,11 +1,10 @@
 use crate::client::{redact_url, wasm_timeout};
 use crate::error::{NatsError, Result};
 use crate::parser::{Op, Parser};
+use crate::transport::outbox::Outbox;
 use crate::types::ServerInfo;
 use std::cell::RefCell;
-use std::future::poll_fn;
 use std::rc::Rc;
-use std::task::{Poll, Waker};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 use web_sys::{
@@ -145,7 +144,7 @@ impl TcpTransport {
     /// Whether close() has been called locally. A close initiated by the
     /// server is not reflected here.
     pub fn is_closed(&self) -> bool {
-        matches!(*self.outbox.state.borrow(), OutboxState::Closed)
+        self.outbox.is_closed()
     }
 }
 
@@ -266,75 +265,6 @@ async fn opened(socket: &Socket) -> std::result::Result<JsValue, JsValue> {
     JsFuture::from(socket.opened()?).await
 }
 
-/// Bytes waiting for the writer task. Lets `send()` stay synchronous while
-/// socket writes are not.
-#[derive(Default)]
-struct Outbox {
-    pending: RefCell<Vec<u8>>,
-    state: RefCell<OutboxState>,
-    writer: RefCell<Option<Waker>>,
-}
-
-#[derive(Default)]
-enum OutboxState {
-    #[default]
-    Open,
-    Closed,
-    Failed(String),
-}
-
-impl Outbox {
-    fn push(&self, data: &[u8]) -> Result<()> {
-        match &*self.state.borrow() {
-            OutboxState::Open => {}
-            OutboxState::Closed => {
-                return Err(NatsError::Connection("connection closed".to_string()));
-            }
-            OutboxState::Failed(reason) => return Err(NatsError::Connection(reason.clone())),
-        }
-        self.pending.borrow_mut().extend_from_slice(data);
-        self.wake_writer();
-        Ok(())
-    }
-
-    /// Stop accepting data. What is already queued is still written.
-    fn close(&self) {
-        self.state.replace(OutboxState::Closed);
-        self.wake_writer();
-    }
-
-    /// Stop accepting data and drop what is queued: the peer is gone.
-    fn fail(&self, reason: &str) {
-        if matches!(*self.state.borrow(), OutboxState::Open) {
-            self.state.replace(OutboxState::Failed(reason.to_string()));
-        }
-        self.pending.borrow_mut().clear();
-        self.wake_writer();
-    }
-
-    fn wake_writer(&self) {
-        if let Some(waker) = self.writer.take() {
-            waker.wake();
-        }
-    }
-
-    /// Resolves to everything queued so far, or None once there will be no more.
-    async fn next_batch(&self) -> Option<Vec<u8>> {
-        poll_fn(|cx| {
-            let batch = self.pending.take();
-            if !batch.is_empty() {
-                return Poll::Ready(Some(batch));
-            }
-            if !matches!(*self.state.borrow(), OutboxState::Open) {
-                return Poll::Ready(None);
-            }
-            self.writer.replace(Some(cx.waker().clone()));
-            Poll::Pending
-        })
-        .await
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TlsPolicy {
     IfRequired,
@@ -399,7 +329,6 @@ fn parse_info(line: &[u8]) -> Result<ServerInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::FutureExt;
 
     fn info(tls: &str) -> ServerInfo {
         let line = format!(
@@ -466,37 +395,5 @@ mod tests {
             parse_info(b"HTTP/1.1 400 Bad Request\r\n"),
             Err(NatsError::Parse(_))
         ));
-    }
-
-    #[test]
-    fn test_outbox_coalesces_sends() {
-        let outbox = Outbox::default();
-        assert!(outbox.next_batch().now_or_never().is_none());
-        outbox.push(b"PUB a 1\r\nx\r\n").unwrap();
-        outbox.push(b"PING\r\n").unwrap();
-        let batch = outbox.next_batch().now_or_never().unwrap();
-        assert_eq!(batch.unwrap(), b"PUB a 1\r\nx\r\nPING\r\n");
-        assert!(outbox.next_batch().now_or_never().is_none());
-    }
-
-    #[test]
-    fn test_outbox_drains_after_close() {
-        let outbox = Outbox::default();
-        outbox.push(b"PING\r\n").unwrap();
-        outbox.close();
-        assert!(outbox.push(b"PONG\r\n").is_err());
-        let batch = outbox.next_batch().now_or_never().unwrap();
-        assert_eq!(batch.unwrap(), b"PING\r\n");
-        assert_eq!(outbox.next_batch().now_or_never(), Some(None));
-    }
-
-    #[test]
-    fn test_outbox_discards_after_failure() {
-        let outbox = Outbox::default();
-        outbox.push(b"PING\r\n").unwrap();
-        outbox.fail("connection closed by server");
-        let err = outbox.push(b"PONG\r\n").unwrap_err();
-        assert!(err.to_string().contains("connection closed by server"));
-        assert_eq!(outbox.next_batch().now_or_never(), Some(None));
     }
 }

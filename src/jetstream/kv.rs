@@ -195,14 +195,6 @@ impl KvStore {
     pub async fn keys(&self) -> Result<Vec<String>> {
         debug_log!("KV: Listing keys in bucket {}", self.bucket);
 
-        // Check if stream has any messages
-        let info_subject = format!("{}.STREAM.INFO.{}", self.js.prefix, self.stream);
-        let response = self.client.request(&info_subject, b"").await?;
-        let stream_info: StreamInfo = super::parse_api_response(&response.data)?;
-        if stream_info.state.messages == 0 {
-            return Ok(Vec::new());
-        }
-
         // Create an ephemeral ordered consumer with last_per_subject delivery
         let inbox = format!("_INBOX.{}", crate::client::generate_inbox_id());
         let filter_subject = format!("{}.{}.>", KV_PREFIX, self.bucket);

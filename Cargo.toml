@@ -21,6 +21,7 @@ thiserror = "2"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
+    "BinaryType",
     "Blob",
     "Crypto",
     "ReadableStream",
@@ -28,6 +29,7 @@ web-sys = { version = "0.3", features = [
     "ReadableStreamGetReaderOptions",
     "ReadableStreamReadResult",
     "ReadableStreamReaderMode",
+    "WebSocket",
     "WorkerGlobalScope",
     "WritableStream",
     "WritableStreamDefaultWriter",

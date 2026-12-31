@@ -121,20 +121,20 @@ Docker Compose runs a single NATS 2.11 node with:
 
 Medians of 9 rounds on an M3 Pro, with a native NATS 2.14 server on loopback using TLS for both transports:
 
-| Operation                     | `wss://`     | `tcp+tls://` | TCP vs WS |
-| ----------------------------- | ------------ | ------------ | --------- |
-| Connect                       | 700 µs       | 625 µs       | 1.1x      |
-| Ping round trip               | 41 µs        | 48 µs        | 0.8x      |
-| Request, 16B                  | 82 µs        | 88 µs        | 0.9x      |
-| Request, 16B, 50 in flight    | 51,000/s     | 208,000/s    | 4.1x      |
-| Publish 16B                   | 285,000/s    | 4,170,000/s  | 14.6x     |
-| Publish 1KB                   | 225,000/s    | 1,790,000/s  | 7.9x      |
-| Publish 64KB                  | 18,000/s     | 36,000/s     | 2.0x      |
-| Subscribe 16B                 | 2,670,000/s  | 2,740,000/s  | 1.0x      |
-| Subscribe 1KB                 | 746,000/s    | 909,000/s    | 1.2x      |
-| Subscribe 64KB                | 35,000/s     | 26,000/s     | 0.7x      |
+| Operation                  | `wss://`    | `tcp+tls://` | TCP vs WS |
+| -------------------------- | ----------- | ------------ | --------- |
+| Connect                    | 725 µs      | 625 µs       | 1.2x      |
+| Ping round trip            | 45 µs       | 50 µs        | 0.9x      |
+| Request, 16B               | 87 µs       | 91 µs        | 1.0x      |
+| Request, 16B, 50 in flight | 103,000/s   | 196,000/s    | 1.9x      |
+| Publish 16B                | 3,770,000/s | 4,000,000/s  | 1.1x      |
+| Publish 1KB                | 1,060,000/s | 1,790,000/s  | 1.7x      |
+| Publish 64KB               | 17,000/s    | 36,000/s     | 2.1x      |
+| Subscribe 16B              | 2,600,000/s | 2,670,000/s  | 1.0x      |
+| Subscribe 1KB              | 725,000/s   | 909,000/s    | 1.3x      |
+| Subscribe 64KB             | 27,000/s    | 25,000/s     | 0.9x      |
 
 - Loopback has almost no latency, so this measures CPU cost. Over a 40 ms round trip, connecting took about 3 round trips in plaintext and 4 with TLS on both transports.
 - When bandwidth is the limit, the transports perform the same. This includes Docker Desktop, whose port proxy hides most of the difference from 1KB up. Point `NATS_URL`, `NATS_WS_URL` and `NATS_TCP_URL` at a native `nats-server` to avoid it.
-- Most of the gain on small publishes comes from batching, which only the TCP transport does. A WebSocket transport patched to batch the same way came within 15% on 16B publishes, but stayed about 2x slower at 1KB and 64KB.
+- Both transports batch what is sent between awaits. Sending each command as its own WebSocket message, as 0.6.0 did, managed 277,000/s at 16B and 208,000/s at 1KB.
 - The subscribe rows used a faster publisher than `bench.ts` does. At 16B its publisher tops out near 3.4M messages/s, close to what the worker can receive.
