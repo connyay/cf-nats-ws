@@ -10,12 +10,23 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use worker::{WebSocket, console_error, console_log, console_warn};
 
+/// What the server has said about the connection, to explain why it closed.
+enum Session {
+    /// No reply to CONNECT yet, which only outlives connect() when the
+    /// handshake is lazy.
+    Unconfirmed,
+    Accepted,
+    /// The server sent this error and closed the connection.
+    Ended(String),
+}
+
 pub struct NatsClient {
     transport: Rc<Transport>,
     server_info: Rc<RefCell<ServerInfo>>,
     subscriptions: Rc<RefCell<HashMap<u64, mpsc::UnboundedSender<Message>>>>,
     next_sid: Rc<RefCell<u64>>,
     pongs: Rc<RefCell<VecDeque<oneshot::Sender<()>>>>,
+    session: Rc<RefCell<Session>>,
     // Request/reply multiplexing: one wildcard inbox subscription shared by
     // all requests instead of a SUB/UNSUB round trip per request.
     inbox_prefix: String,
@@ -127,56 +138,31 @@ impl NatsClient {
         })?;
         debug_log!("NatsClient: Got server info: {:?}", server_info.server_id);
 
+        let lazy_handshake = options.lazy_handshake;
+
         // Send CONNECT
         let connect_cmd = protocol::build_connect_cmd(&ConnectInfo::from(options))?;
         debug_log!("NatsClient: Sending CONNECT command");
         transport.send(&connect_cmd)?;
 
-        // Send initial PING to complete handshake
-        debug_log!("NatsClient: Sending initial PING");
-        transport.send(protocol::PING)?;
-
-        // Wait for the PONG (or -ERR, e.g. auth failure) so connect() reports
-        // handshake failures instead of returning a client that appears
-        // connected. This also consumes the handshake PONG, so it can't
-        // complete an unrelated flush() early.
-        let handshake = async {
-            loop {
-                let Some(data) = transport.next_message().await? else {
-                    return Err(NatsError::Connection(
-                        "connection closed during handshake".to_string(),
-                    ));
-                };
-                let mut pong = false;
-                for op in parser.parse(&data)? {
-                    match op {
-                        Op::Pong => pong = true,
-                        Op::Err(e) => return Err(NatsError::Server(e)),
-                        Op::Ping => transport.send(protocol::PONG)?,
-                        Op::Info(json) => match ServerInfo::from_json(&json) {
-                            Ok(info) => server_info = info,
-                            Err(e) => {
-                                console_warn!("NatsClient: Failed to parse INFO update: {}", e);
-                            }
-                        },
-                        _ => {}
-                    }
-                }
-                if pong {
-                    return Ok(());
-                }
-            }
-        };
-        wasm_timeout(5000, std::pin::pin!(handshake))
-            .await
-            .map_err(|_| NatsError::Connection("handshake timed out".to_string()))??;
-        debug_log!("NatsClient: Handshake complete");
+        if !lazy_handshake {
+            let handshake = Self::handshake(&transport, &mut parser, &mut server_info);
+            wasm_timeout(5000, std::pin::pin!(handshake))
+                .await
+                .map_err(|_| NatsError::Connection("handshake timed out".to_string()))??;
+            debug_log!("NatsClient: Handshake complete");
+        }
 
         let transport = Rc::new(transport);
         let subscriptions = Rc::new(RefCell::new(HashMap::new()));
         let next_sid = Rc::new(RefCell::new(1));
         let pongs = Rc::new(RefCell::new(VecDeque::new()));
         let server_info = Rc::new(RefCell::new(server_info));
+        let session = Rc::new(RefCell::new(if lazy_handshake {
+            Session::Unconfirmed
+        } else {
+            Session::Accepted
+        }));
 
         let client = Self {
             transport: transport.clone(),
@@ -184,6 +170,7 @@ impl NatsClient {
             subscriptions: subscriptions.clone(),
             next_sid,
             pongs: pongs.clone(),
+            session: session.clone(),
             inbox_prefix: format!("_INBOX.{}", generate_inbox_id()),
             resp_map: Rc::new(RefCell::new(HashMap::new())),
             next_resp_token: RefCell::new(1),
@@ -203,6 +190,7 @@ impl NatsClient {
                 subs_clone.clone(),
                 pongs_clone.clone(),
                 info_clone,
+                session,
             )
             .await
             {
@@ -218,12 +206,51 @@ impl NatsClient {
         Ok(client)
     }
 
+    /// Send a PING and wait for the PONG (or -ERR, e.g. auth failure) so
+    /// connect() reports handshake failures instead of returning a client that
+    /// appears connected. This also consumes the handshake PONG, so it can't
+    /// complete an unrelated flush() early.
+    async fn handshake(
+        transport: &Transport,
+        parser: &mut Parser,
+        server_info: &mut ServerInfo,
+    ) -> Result<()> {
+        debug_log!("NatsClient: Sending initial PING");
+        transport.send(protocol::PING)?;
+        loop {
+            let Some(data) = transport.next_message().await? else {
+                return Err(NatsError::Connection(
+                    "connection closed during handshake".to_string(),
+                ));
+            };
+            let mut pong = false;
+            for op in parser.parse(&data)? {
+                match op {
+                    Op::Pong => pong = true,
+                    Op::Err(e) => return Err(NatsError::Server(e)),
+                    Op::Ping => transport.send(protocol::PONG)?,
+                    Op::Info(json) => match ServerInfo::from_json(&json) {
+                        Ok(info) => *server_info = info,
+                        Err(e) => {
+                            console_warn!("NatsClient: Failed to parse INFO update: {}", e);
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            if pong {
+                return Ok(());
+            }
+        }
+    }
+
     async fn process_messages(
         transport: Rc<Transport>,
         mut parser: Parser,
         subscriptions: Rc<RefCell<HashMap<u64, mpsc::UnboundedSender<Message>>>>,
         pongs: Rc<RefCell<VecDeque<oneshot::Sender<()>>>>,
         server_info: Rc<RefCell<ServerInfo>>,
+        session: Rc<RefCell<Session>>,
     ) -> Result<()> {
         debug_log!("NatsClient: Message processor started");
 
@@ -236,6 +263,9 @@ impl NatsClient {
                 debug_log!("NatsClient: Parsed {} operations", ops.len());
 
                 for op in ops {
+                    if matches!(op, Op::Msg(..) | Op::HMsg(..) | Op::Pong | Op::Ok) {
+                        session.replace(Session::Accepted);
+                    }
                     match op {
                         Op::Msg(msg, sid) | Op::HMsg(msg, sid) => {
                             debug_log!("NatsClient: Got MSG/HMSG for sid {}", sid);
@@ -269,6 +299,7 @@ impl NatsClient {
                                     "NatsClient: Fatal server error, closing connection: {}",
                                     e
                                 );
+                                session.replace(Session::Ended(e.clone()));
                                 let _ = transport.close();
                                 return Err(NatsError::Server(e));
                             }
@@ -294,6 +325,25 @@ impl NatsClient {
             }
         }
         Ok(())
+    }
+
+    fn send(&self, data: &[u8]) -> Result<()> {
+        self.transport.send(data).map_err(|e| self.explain(e))
+    }
+
+    /// Replace an error caused by the connection closing with the reason it
+    /// closed, if known.
+    fn explain(&self, error: NatsError) -> NatsError {
+        match &*self.session.borrow() {
+            Session::Ended(reason) => NatsError::Server(reason.clone()),
+            // The server's error can be lost if it closes the connection while
+            // we are still sending.
+            Session::Unconfirmed if !self.transport.is_closed() => NatsError::Connection(
+                "connection closed before the server accepted it; check the credentials"
+                    .to_string(),
+            ),
+            _ => error,
+        }
     }
 
     fn check_payload_size(&self, size: usize) -> Result<()> {
@@ -350,7 +400,7 @@ impl NatsClient {
             self.check_payload_size(data.len())?;
             protocol::build_pub_cmd(subject, reply, data)?
         };
-        self.transport.send(&cmd)
+        self.send(&cmd)
     }
 
     pub async fn subscribe(&self, subject: &str) -> Result<SubscriptionHandle> {
@@ -385,7 +435,7 @@ impl NatsClient {
 
         let cmd = protocol::build_sub_cmd(subject, queue, sid)?;
         debug_log!("NatsClient: Sending SUB command");
-        self.transport.send(&cmd)?;
+        self.send(&cmd)?;
 
         Ok(SubscriptionHandle {
             sid,
@@ -447,7 +497,9 @@ impl NatsClient {
         let msg = match wasm_timeout(timeout_ms, rx).await {
             Ok(Ok(msg)) => msg,
             // Sender dropped: the mux pump exited because the connection closed
-            Ok(Err(_)) => return Err(NatsError::Connection("connection closed".to_string())),
+            Ok(Err(_)) => {
+                return Err(self.explain(NatsError::Connection("connection closed".to_string())));
+            }
             Err(e) => {
                 self.resp_map.borrow_mut().remove(&token);
                 return Err(e);
@@ -513,7 +565,7 @@ impl NatsClient {
         {
             self.pongs.borrow_mut().push_back(tx);
         }
-        if let Err(e) = self.transport.send(protocol::PING) {
+        if let Err(e) = self.send(protocol::PING) {
             // Remove the waiter we just queued, or the next flush's PONG
             // would pop it and desync the FIFO.
             self.pongs.borrow_mut().pop_back();
@@ -522,7 +574,7 @@ impl NatsClient {
 
         wasm_timeout(5000, rx)
             .await?
-            .map_err(|_| NatsError::InvalidState("Flush cancelled".to_string()))?;
+            .map_err(|_| self.explain(NatsError::InvalidState("Flush cancelled".to_string())))?;
 
         debug_log!("NatsClient: Flush complete - PONG received");
         Ok(())

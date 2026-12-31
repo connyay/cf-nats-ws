@@ -14,13 +14,15 @@ type FakeServerOptions = {
   tls?: "after-info" | "first";
   /** Override how INFO is written. */
   writeInfo?: (socket: Socket, info: string) => void;
+  /** What to do with data from the client instead of answering its PINGs. */
+  onData?: "ignore" | "close";
 };
 
 /**
  * Just enough of a NATS server to complete the handshake, so tests can control
  * how TLS is negotiated and see exactly what the client sent, and over what.
  */
-async function fakeNats({ info, tls, writeInfo }: FakeServerOptions = {}) {
+async function fakeNats({ info, tls, writeInfo, onData }: FakeServerOptions = {}) {
   const received = { plaintext: "", tls: "" };
   const line = `INFO ${JSON.stringify({
     server_id: "fake",
@@ -39,6 +41,8 @@ async function fakeNats({ info, tls, writeInfo }: FakeServerOptions = {}) {
     const serve = (socket: Socket, channel: keyof typeof received) =>
       socket.on("data", (data) => {
         received[channel] += data;
+        if (onData === "close") raw.destroy();
+        if (onData) return;
         for (const _ of data.toString().matchAll(/^PING\r\n/gm)) socket.write("PONG\r\n");
       });
     const secure = () => {
@@ -62,7 +66,7 @@ async function fakeNats({ info, tls, writeInfo }: FakeServerOptions = {}) {
   return { port: (server.address() as AddressInfo).port, received };
 }
 
-async function connect(url: string, options: { tls_first?: boolean } = {}) {
+async function connect(url: string, options: Record<string, unknown> = {}) {
   const res = await workerFetch("connect", { method: "POST", body: { url, ...options } });
   return { ok: res.ok, text: await res.text() };
 }
@@ -131,6 +135,21 @@ describe.runIf(process.env.NATS_TRANSPORT === "tcp")("tcp transport", () => {
     const { ok, text } = await connect(`tcp://localhost:${port}`);
     expect(ok).toBe(false);
     expect(text).toContain("timed out");
+  });
+
+  it("lazy handshake doesn't wait for the server", async () => {
+    const { port, received } = await fakeNats({ onData: "ignore" });
+    const result = await connect(`tcp://localhost:${port}`, { lazy_handshake: true });
+    expect(result).toEqual({ ok: true, text: "fake" });
+    await expect.poll(() => received.plaintext).toContain("CONNECT {");
+    expect(received.plaintext).not.toContain("PING");
+  });
+
+  it("lazy handshake explains a rejection when the server's error is lost", async () => {
+    const { port } = await fakeNats({ onData: "close" });
+    const result = await connect(`tcp://localhost:${port}`, { lazy_handshake: true, then: "flush" });
+    expect(result.ok).toBe(false);
+    expect(result.text).toContain("before the server accepted it; check the credentials");
   });
 
   it("reports a refused connection", async () => {

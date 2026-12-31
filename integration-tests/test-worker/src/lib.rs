@@ -22,9 +22,16 @@ async fn sleep_ms(ms: u32) {
 
 #[derive(Deserialize)]
 struct ConnectRequest {
-    url: String,
+    /// Defaults to NATS_URL
+    url: Option<String>,
+    /// Defaults to NATS_TOKEN
+    token: Option<String>,
     #[serde(default)]
     tls_first: bool,
+    #[serde(default)]
+    lazy_handshake: bool,
+    /// Operation to run once connected: "flush" or "request"
+    then: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -144,14 +151,42 @@ async fn connect_nats_url(env: &Env, url: &str) -> Result<NatsClient> {
         .map_err(|e| Error::RustError(format!("NATS connect: {e}")))
 }
 
+async fn connect_and_run(env: &Env, body: ConnectRequest) -> Result<String> {
+    let url = match body.url {
+        Some(url) => url,
+        None => env.var("NATS_URL")?.to_string(),
+    };
+    let mut options = client_options(env);
+    options.lazy_handshake = body.lazy_handshake;
+    if body.token.is_some() {
+        options.auth_token = body.token;
+    }
+
+    let client = if body.tls_first {
+        connect_nats_tls_first(&url, options).await?
+    } else {
+        NatsClient::connect_with_options(&url, options)
+            .await
+            .map_err(nats_err)?
+    };
+    match body.then.as_deref() {
+        Some("flush") => client.flush().await.map_err(nats_err)?,
+        Some("request") => {
+            client.request("test.nobody", b"").await.map_err(nats_err)?;
+        }
+        _ => {}
+    }
+    Ok(client.server_info().server_id)
+}
+
 /// Open the socket ourselves with TLS from the first byte, then hand it to
 /// `NatsClient::from_socket`, as needed for servers with `handshake_first`.
-async fn connect_nats_tls_first(env: &Env, url: &str) -> Result<NatsClient> {
-    let options = js_sys::Object::new();
-    js_sys::Reflect::set(&options, &"secureTransport".into(), &"on".into())?;
+async fn connect_nats_tls_first(url: &str, options: ClientOptions) -> Result<NatsClient> {
+    let socket_options = js_sys::Object::new();
+    js_sys::Reflect::set(&socket_options, &"secureTransport".into(), &"on".into())?;
     let address = url.trim_start_matches("tcp://");
-    let socket = worker::worker_sys::connect(address.into(), options.into())?;
-    NatsClient::from_socket(socket, client_options(env))
+    let socket = worker::worker_sys::connect(address.into(), socket_options.into())?;
+    NatsClient::from_socket(socket, options)
         .await
         .map_err(|e| Error::RustError(format!("NATS connect over supplied socket: {e}")))
 }
@@ -207,13 +242,8 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .post_async("/bench/:scenario", bench::run)
         .post_async("/connect", |mut req, ctx| async move {
             let body: ConnectRequest = req.json().await?;
-            let connected = if body.tls_first {
-                connect_nats_tls_first(&ctx.env, &body.url).await
-            } else {
-                connect_nats_url(&ctx.env, &body.url).await
-            };
-            match connected {
-                Ok(client) => Response::ok(client.server_info().server_id),
+            match connect_and_run(&ctx.env, body).await {
+                Ok(server_id) => Response::ok(server_id),
                 Err(e) => Response::error(e.to_string(), 502),
             }
         })

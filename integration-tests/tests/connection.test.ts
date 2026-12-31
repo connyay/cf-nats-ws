@@ -23,3 +23,29 @@ describe("connection", () => {
     expect(await res.text()).toBe("flushed");
   });
 });
+
+describe("handshake", () => {
+  const connect = async (body: Record<string, unknown>) => {
+    const res = await workerFetch("connect", { method: "POST", body });
+    return { status: res.status, text: await res.text() };
+  };
+  const rejected = {
+    status: 502,
+    text: expect.stringContaining("Server error: 'Authorization Violation'"),
+  };
+
+  it("rejects a bad token from connect()", async () => {
+    expect(await connect({ token: "wrong" })).toEqual(rejected);
+  });
+
+  it("lazy handshake works with a good token", async () => {
+    expect(await connect({ lazy_handshake: true, then: "flush" })).toMatchObject({ status: 200 });
+  });
+
+  it("lazy handshake defers a bad token to the first operation", async () => {
+    const lazy = { token: "wrong", lazy_handshake: true };
+    expect(await connect(lazy)).toMatchObject({ status: 200 });
+    expect(await connect({ ...lazy, then: "flush" })).toEqual(rejected);
+    expect(await connect({ ...lazy, then: "request" })).toEqual(rejected);
+  });
+});

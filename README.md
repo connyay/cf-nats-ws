@@ -122,6 +122,22 @@ let options = ClientOptions {
 let client = NatsClient::connect_with_options("wss://nats.example.com", options).await?;
 ```
 
+### Lazy handshake
+
+By default, `connect` waits for the server to accept the connection. Workers that connect on every request can skip that wait and save a network round trip:
+
+```rust
+let options = ClientOptions {
+    lazy_handshake: true,
+    ..Default::default()
+};
+let client = NatsClient::connect_with_options("wss://nats.example.com", options).await?;
+client.publish("events", b"data")?;
+client.flush().await?; // Fails if the server rejected the connection
+```
+
+If the server rejects the connection, because of a bad token for example, `connect` still succeeds and the first `flush` or `request` returns the error. Messages published without a later `flush` can be lost without an error.
+
 ## JetStream
 
 ```rust

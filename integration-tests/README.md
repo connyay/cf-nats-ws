@@ -58,7 +58,7 @@ The test worker (`test-worker/`) is a minimal Cloudflare Worker that exposes HTT
 | Endpoint                          | Method | Description                                                              |
 | --------------------------------- | ------ | ------------------------------------------------------------------------ |
 | `/health`                         | GET    | Health check                                                             |
-| `/connect`                        | POST   | Connect to a given URL (`{ url, tls_first? }`)                           |
+| `/connect`                        | POST   | Connect with given options (see `ConnectRequest`)                        |
 | `/bench/:scenario`                | POST   | Time one benchmark batch (see `test-worker/src/bench.rs`)                |
 | `/publish`                        | POST   | Publish a message (`{ subject, data }`)                                  |
 | `/publish-burst`                  | POST   | Publish without flushing (`{ subject, count, size }`)                    |
@@ -85,7 +85,7 @@ The test worker (`test-worker/`) is a minimal Cloudflare Worker that exposes HTT
 | File                        | Coverage                                                                  |
 | --------------------------- | ------------------------------------------------------------------------- |
 | `smoke.test.ts`             | NATS connectivity, worker health                                          |
-| `connection.test.ts`        | Server info, flush                                                        |
+| `connection.test.ts`        | Server info, flush, rejected credentials, lazy handshake                  |
 | `tcp.test.ts`               | TLS negotiation and connection failures over TCP, against a fake server   |
 | `pubsub.test.ts`            | Worker publishes, test-side subscribes and verifies                       |
 | `publish-reply.test.ts`     | Publish with explicit reply subject                                       |
@@ -134,7 +134,7 @@ Medians of 9 rounds on an M3 Pro, with a native NATS 2.14 server on loopback usi
 | Subscribe 1KB              | 725,000/s   | 909,000/s    | 1.3x      |
 | Subscribe 64KB             | 27,000/s    | 25,000/s     | 0.9x      |
 
-- Loopback has almost no latency, so this measures CPU cost. Over a 40 ms round trip, connecting took about 3 round trips in plaintext and 4 with TLS on both transports.
+- Loopback has almost no latency, so this measures CPU cost. Over a 40 ms round trip, connecting took about 3 round trips in plaintext and 4 with TLS on both transports. `lazy_handshake` saves one of them.
 - When bandwidth is the limit, the transports perform the same. This includes Docker Desktop, whose port proxy hides most of the difference from 1KB up. Point `NATS_URL`, `NATS_WS_URL` and `NATS_TCP_URL` at a native `nats-server` to avoid it.
 - Both transports batch what is sent between awaits. Sending each command as its own WebSocket message, as 0.6.0 did, managed 277,000/s at 16B and 208,000/s at 1KB.
 - The subscribe rows used a faster publisher than `bench.ts` does. At 16B its publisher tops out near 3.4M messages/s, close to what the worker can receive.

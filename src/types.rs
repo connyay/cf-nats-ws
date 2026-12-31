@@ -152,6 +152,14 @@ pub struct ClientOptions {
     pub pass: Option<String>,
     pub jwt: Option<String>,
     pub nkey: Option<String>,
+    /// Return from `connect` without waiting for the server to accept the
+    /// connection, which saves a network round trip.
+    ///
+    /// If the server rejects it (bad credentials, for example), the first
+    /// operation that waits for the server, such as `flush` or `request`, fails
+    /// with that error instead. Publishing without a later `flush` can then
+    /// lose messages with no error.
+    pub lazy_handshake: bool,
 }
 
 impl Default for ClientOptions {
@@ -167,6 +175,7 @@ impl Default for ClientOptions {
             pass: None,
             jwt: None,
             nkey: None,
+            lazy_handshake: false,
         }
     }
 }
@@ -281,6 +290,7 @@ mod tests {
             pass: Some("secret".to_string()),
             jwt: Some("jwt-value".to_string()),
             nkey: Some("nkey-value".to_string()),
+            lazy_handshake: false,
         };
 
         let info = ConnectInfo::from(opts);
