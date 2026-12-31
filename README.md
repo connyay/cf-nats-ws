@@ -47,6 +47,55 @@ TCP suits servers without a WebSocket listener. It also takes about half the CPU
 
 For servers with `handshake_first` enabled, open the socket with `secureTransport: "on"` and pass it to `NatsClient::from_socket`.
 
+### Connecting through Workers VPC
+
+To reach a NATS server on a private network, create a [VPC Service](https://developers.cloudflare.com/workers-vpc/configuration/vpc-services/) for it and bind it to your Worker:
+
+```sh
+wrangler vpc service create nats --type tcp --tcp-port 4222 --hostname nats.internal --tunnel-id <TUNNEL_ID>
+```
+
+```toml
+[[vpc_services]]
+binding = "NATS"
+service_id = "<SERVICE_ID>"
+remote = true # Use the binding in `wrangler dev`
+```
+
+Then open a socket through the binding and pass it to `NatsClient::from_socket`:
+
+```rust
+use cf_nats_ws::{ClientOptions, NatsClient};
+use worker::wasm_bindgen::{self, prelude::*};
+use worker::{Env, Error, Result, js_sys, worker_sys::Socket};
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(extends = js_sys::Object)]
+    type VpcService;
+
+    #[wasm_bindgen(method, catch)]
+    fn connect(this: &VpcService, address: &str) -> std::result::Result<Socket, JsValue>;
+}
+
+async fn connect_nats(env: &Env) -> Result<NatsClient> {
+    let service: VpcService = env.service("NATS")?.into_rpc();
+    // The address is required, but the VPC Service decides where this connects
+    let socket = service.connect("nats.internal:4222")?;
+
+    let options = ClientOptions {
+        auth_token: Some(env.secret("NATS_TOKEN")?.to_string()),
+        lazy_handshake: true, // See "Lazy handshake" below
+        ..Default::default()
+    };
+    NatsClient::from_socket(socket, options)
+        .await
+        .map_err(|e| Error::RustError(e.to_string()))
+}
+```
+
+The NATS server must not require TLS, because VPC sockets can't be upgraded to TLS after connecting. Credentials and messages are unencrypted between `cloudflared` and the server, so run them on the same trusted network.
+
 ### Publishing
 
 ```rust

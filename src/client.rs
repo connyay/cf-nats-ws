@@ -10,6 +10,9 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use worker::{WebSocket, console_error, console_log, console_warn};
 
+/// How long the server has to send INFO, and then to answer the handshake.
+const HANDSHAKE_TIMEOUT_MS: i32 = 5000;
+
 /// What the server has said about the connection, to explain why it closed.
 enum Session {
     /// No reply to CONNECT yet, which only outlives connect() when the
@@ -105,37 +108,15 @@ impl NatsClient {
         let mut parser = Parser::new();
 
         debug_log!("NatsClient: Waiting for INFO message");
-        // Wait for INFO message
-        let mut server_info = None;
-        let mut attempts = 0;
-        while server_info.is_none() && attempts < 10 {
-            attempts += 1;
-            debug_log!("NatsClient: Attempt {} to get INFO message", attempts);
-
-            let Some(data) = transport.next_message().await? else {
-                return Err(NatsError::Connection(
-                    "connection closed before INFO received".to_string(),
-                ));
-            };
-            debug_log!("NatsClient: Received data: {} bytes", data.len());
-            for op in parser.parse(&data)? {
-                match op {
-                    Op::Info(json) => {
-                        debug_log!("NatsClient: Got INFO: {}", json);
-                        server_info = Some(ServerInfo::from_json(&json)?);
-                    }
-                    Op::Ping => transport.send(protocol::PONG)?,
-                    Op::Err(e) => return Err(NatsError::Server(e)),
-                    op => {
-                        console_warn!("NatsClient: Got unexpected op: {:?}", op);
-                    }
-                }
-            }
-        }
-
-        let mut server_info = server_info.ok_or_else(|| {
-            NatsError::Connection("No INFO message received after 10 attempts".to_string())
-        })?;
+        let info = Self::wait_for_info(&transport, &mut parser);
+        let mut server_info = wasm_timeout(HANDSHAKE_TIMEOUT_MS, std::pin::pin!(info))
+            .await
+            .map_err(|_| {
+                NatsError::Connection(
+                    "timed out waiting for INFO; check that the address is a NATS server"
+                        .to_string(),
+                )
+            })??;
         debug_log!("NatsClient: Got server info: {:?}", server_info.server_id);
 
         let lazy_handshake = options.lazy_handshake;
@@ -147,7 +128,7 @@ impl NatsClient {
 
         if !lazy_handshake {
             let handshake = Self::handshake(&transport, &mut parser, &mut server_info);
-            wasm_timeout(5000, std::pin::pin!(handshake))
+            wasm_timeout(HANDSHAKE_TIMEOUT_MS, std::pin::pin!(handshake))
                 .await
                 .map_err(|_| NatsError::Connection("handshake timed out".to_string()))??;
             debug_log!("NatsClient: Handshake complete");
@@ -204,6 +185,35 @@ impl NatsClient {
         });
 
         Ok(client)
+    }
+
+    /// Wait for the INFO that the server opens every connection with.
+    async fn wait_for_info(transport: &Transport, parser: &mut Parser) -> Result<ServerInfo> {
+        let mut server_info = None;
+        loop {
+            let Some(data) = transport.next_message().await? else {
+                return Err(NatsError::Connection(
+                    "connection closed before INFO received".to_string(),
+                ));
+            };
+            debug_log!("NatsClient: Received data: {} bytes", data.len());
+            for op in parser.parse(&data)? {
+                match op {
+                    Op::Info(json) => {
+                        debug_log!("NatsClient: Got INFO: {}", json);
+                        server_info = Some(ServerInfo::from_json(&json)?);
+                    }
+                    Op::Ping => transport.send(protocol::PONG)?,
+                    Op::Err(e) => return Err(NatsError::Server(e)),
+                    op => {
+                        console_warn!("NatsClient: Got unexpected op: {:?}", op);
+                    }
+                }
+            }
+            if let Some(server_info) = server_info {
+                return Ok(server_info);
+            }
+        }
     }
 
     /// Send a PING and wait for the PONG (or -ERR, e.g. auth failure) so

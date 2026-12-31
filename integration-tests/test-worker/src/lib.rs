@@ -26,6 +26,11 @@ struct ConnectRequest {
     url: Option<String>,
     /// Defaults to NATS_TOKEN
     token: Option<String>,
+    /// Open the socket ourselves and hand it to `from_socket` or
+    /// `from_websocket`, depending on the URL
+    #[serde(default)]
+    supply_socket: bool,
+    /// With `supply_socket`, start TLS before the server sends INFO
     #[serde(default)]
     tls_first: bool,
     #[serde(default)]
@@ -162,8 +167,10 @@ async fn connect_and_run(env: &Env, body: ConnectRequest) -> Result<String> {
         options.auth_token = body.token;
     }
 
-    let client = if body.tls_first {
-        connect_nats_tls_first(&url, options).await?
+    let client = if body.supply_socket && url.starts_with("tcp://") {
+        connect_nats_over_socket(&url, body.tls_first, options).await?
+    } else if body.supply_socket {
+        connect_nats_via_fetch(&url, options).await?
     } else {
         NatsClient::connect_with_options(&url, options)
             .await
@@ -179,11 +186,21 @@ async fn connect_and_run(env: &Env, body: ConnectRequest) -> Result<String> {
     Ok(client.server_info().server_id)
 }
 
-/// Open the socket ourselves with TLS from the first byte, then hand it to
-/// `NatsClient::from_socket`, as needed for servers with `handshake_first`.
-async fn connect_nats_tls_first(url: &str, options: ClientOptions) -> Result<NatsClient> {
+/// Open the socket ourselves, then hand it to `NatsClient::from_socket`. This
+/// is how sockets from bindings are used, and servers with `handshake_first`,
+/// which need TLS from the first byte.
+async fn connect_nats_over_socket(
+    url: &str,
+    tls: bool,
+    options: ClientOptions,
+) -> Result<NatsClient> {
+    let secure_transport = if tls { "on" } else { "off" };
     let socket_options = js_sys::Object::new();
-    js_sys::Reflect::set(&socket_options, &"secureTransport".into(), &"on".into())?;
+    js_sys::Reflect::set(
+        &socket_options,
+        &"secureTransport".into(),
+        &secure_transport.into(),
+    )?;
     let address = url.trim_start_matches("tcp://");
     let socket = worker::worker_sys::connect(address.into(), socket_options.into())?;
     NatsClient::from_socket(socket, options)
@@ -194,15 +211,13 @@ async fn connect_nats_tls_first(url: &str, options: ClientOptions) -> Result<Nat
 /// Establish the WebSocket ourselves via `fetch()` with an `Upgrade` header,
 /// then hand the socket to `NatsClient::from_websocket`. This mirrors how a
 /// socket obtained from a binding (e.g. a VPC Service) would be used.
-async fn connect_nats_via_fetch(env: &Env) -> Result<NatsClient> {
-    let nats_url = env.var("NATS_WS_URL")?.to_string();
-
+async fn connect_nats_via_fetch(nats_url: &str, options: ClientOptions) -> Result<NatsClient> {
     let http_url = if let Some(rest) = nats_url.strip_prefix("ws://") {
         format!("http://{rest}")
     } else if let Some(rest) = nats_url.strip_prefix("wss://") {
         format!("https://{rest}")
     } else {
-        nats_url
+        nats_url.to_string()
     };
 
     let mut req = Request::new(&http_url, Method::Get)?;
@@ -213,7 +228,7 @@ async fn connect_nats_via_fetch(env: &Env) -> Result<NatsClient> {
         Error::RustError(format!("fetch did not return a websocket (status {status})"))
     })?;
 
-    NatsClient::from_websocket(ws, client_options(env))
+    NatsClient::from_websocket(ws, options)
         .await
         .map_err(|e| Error::RustError(format!("NATS connect over fetched websocket: {e}")))
 }
@@ -286,7 +301,8 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         // --- fetch()-established WebSocket handed to NatsClient::from_websocket ---
         .post_async("/fetch-websocket/publish", |mut req, ctx| async move {
             let body: PublishRequest = req.json().await?;
-            let client = connect_nats_via_fetch(&ctx.env).await?;
+            let url = ctx.env.var("NATS_WS_URL")?.to_string();
+            let client = connect_nats_via_fetch(&url, client_options(&ctx.env)).await?;
             client
                 .publish(&body.subject, body.data.as_bytes())
                 .map_err(nats_err)?;

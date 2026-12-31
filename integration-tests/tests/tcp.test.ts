@@ -34,7 +34,10 @@ async function fakeNats({ info, tls, writeInfo, onData }: FakeServerOptions = {}
     ...info,
   })}\r\n`;
 
+  let onClosed: () => void;
+  const closed = new Promise<void>((resolve) => (onClosed = resolve));
   const server = createServer((raw) => {
+    raw.on("close", () => onClosed());
     cleanups.push(() => raw.destroy());
     raw.on("error", () => {});
 
@@ -63,7 +66,15 @@ async function fakeNats({ info, tls, writeInfo, onData }: FakeServerOptions = {}
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   cleanups.push(() => server.close());
-  return { port: (server.address() as AddressInfo).port, received };
+  return { port: (server.address() as AddressInfo).port, received, closed };
+}
+
+async function writeSlowly(socket: Socket, info: string) {
+  socket.setNoDelay(true);
+  for (const part of info.match(/[^]{1,8}/g)!) {
+    socket.write(part);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 async function connect(url: string, options: Record<string, unknown> = {}) {
@@ -112,21 +123,16 @@ describe.runIf(process.env.NATS_TRANSPORT === "tcp")("tcp transport", () => {
 
   it("from_socket() supports TLS-first servers", async () => {
     const { port, received } = await fakeNats({ info: { tls_required: true }, tls: "first" });
-    const result = await connect(`tcp://localhost:${port}`, { tls_first: true });
+    const result = await connect(`tcp://localhost:${port}`, {
+      supply_socket: true,
+      tls_first: true,
+    });
     expect(result).toEqual({ ok: true, text: "fake" });
     expect(received.tls).toContain("CONNECT {");
   });
 
   it("reassembles INFO split across segments", async () => {
-    const { port } = await fakeNats({
-      writeInfo: async (socket, info) => {
-        socket.setNoDelay(true);
-        for (const part of info.match(/[^]{1,10}/g)!) {
-          socket.write(part);
-          await new Promise((resolve) => setTimeout(resolve, 1));
-        }
-      },
-    });
+    const { port } = await fakeNats({ writeInfo: writeSlowly });
     expect(await connect(`tcp://localhost:${port}`)).toEqual({ ok: true, text: "fake" });
   });
 
@@ -135,6 +141,20 @@ describe.runIf(process.env.NATS_TRANSPORT === "tcp")("tcp transport", () => {
     const { ok, text } = await connect(`tcp://localhost:${port}`);
     expect(ok).toBe(false);
     expect(text).toContain("timed out");
+  });
+
+  it("from_socket() times out when the server never sends INFO", async () => {
+    const { port, closed } = await fakeNats({ writeInfo: () => {} });
+    const { ok, text } = await connect(`tcp://localhost:${port}`, { supply_socket: true });
+    expect(ok).toBe(false);
+    expect(text).toContain("timed out waiting for INFO");
+    await closed;
+  });
+
+  it("from_socket() reassembles INFO split across many segments", async () => {
+    const { port } = await fakeNats({ writeInfo: writeSlowly });
+    const result = await connect(`tcp://localhost:${port}`, { supply_socket: true });
+    expect(result).toEqual({ ok: true, text: "fake" });
   });
 
   it("lazy handshake doesn't wait for the server", async () => {
