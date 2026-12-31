@@ -8,6 +8,47 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use worker::{WebSocket, WebsocketEvent, console_error};
 
+mod tcp;
+
+pub use tcp::TcpTransport;
+
+/// The connection a client runs over. NATS is a byte stream either way:
+/// WebSocket message boundaries carry no meaning.
+pub(crate) enum Transport {
+    WebSocket(WsTransport),
+    Tcp(TcpTransport),
+}
+
+impl Transport {
+    pub fn send(&self, data: &[u8]) -> Result<()> {
+        match self {
+            Self::WebSocket(ws) => ws.send(data),
+            Self::Tcp(tcp) => tcp.send(data),
+        }
+    }
+
+    pub async fn next_message(&self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::WebSocket(ws) => ws.next_message().await,
+            Self::Tcp(tcp) => tcp.next_message().await,
+        }
+    }
+
+    pub fn close(&self) -> Result<()> {
+        match self {
+            Self::WebSocket(ws) => ws.close(),
+            Self::Tcp(tcp) => tcp.close(),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        match self {
+            Self::WebSocket(ws) => ws.is_closed(),
+            Self::Tcp(tcp) => tcp.is_closed(),
+        }
+    }
+}
+
 pub struct WsTransport {
     ws: Arc<WebSocket>,
     receiver: Rc<RefCell<mpsc::UnboundedReceiver<Vec<u8>>>>,

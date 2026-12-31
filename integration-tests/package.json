@@ -9,6 +9,8 @@
     "test:watch": "NODE_OPTIONS='--experimental-vm-modules' vitest",
     "test:no-build": "NODE_OPTIONS='--experimental-vm-modules' vitest run",
     "test:no-build:watch": "NODE_OPTIONS='--experimental-vm-modules' vitest",
+    "prebench": "npm run build:worker",
+    "bench": "BENCH=1 node bench.ts",
     "docker:up": "docker compose up -d --wait",
     "docker:down": "docker compose down"
   },

@@ -19,13 +19,15 @@ Tests use two independent NATS connections to verify real message flow:
 │                       │         │  (Docker)    │
 │  Miniflare            │         │              │
 │  └─ test-worker       │◄─WS────►│              │
-│     (cf-nats-ws :8443)│         └──────────────┘
+│     (cf-nats-ws)      │◄─TCP───►│              │
+│                       │         └──────────────┘
 └───────────────────────┘
 ```
 
 - **Test-side** connects via TCP (port 4222) using `nats.js` to subscribe, publish, and verify messages
-- **Test worker** connects via WebSocket (port 8443) using `cf-nats-ws` through Miniflare
+- **Test worker** connects via WebSocket (port 8443) or TCP (port 4222) using `cf-nats-ws` through Miniflare
 - Both hit the same NATS server, proving messages flow end-to-end
+- Every suite runs once per transport, as the Vitest projects `ws` and `tcp`. Run one with `npm test -- --project tcp`
 
 ## Quick start
 
@@ -47,6 +49,7 @@ npm run docker:down  # tear down
 | `npm run test:no-build`       | Run tests without rebuilding the worker |
 | `npm run test:watch`          | Build + watch mode                      |
 | `npm run test:no-build:watch` | Watch mode without rebuild              |
+| `npm run bench`               | Build worker, then compare transports   |
 
 ## Test worker
 
@@ -55,7 +58,10 @@ The test worker (`test-worker/`) is a minimal Cloudflare Worker that exposes HTT
 | Endpoint                          | Method | Description                                                              |
 | --------------------------------- | ------ | ------------------------------------------------------------------------ |
 | `/health`                         | GET    | Health check                                                             |
+| `/connect`                        | POST   | Connect to a given URL (`{ url, tls_first? }`)                           |
+| `/bench/:scenario`                | POST   | Time one benchmark batch (see `test-worker/src/bench.rs`)                |
 | `/publish`                        | POST   | Publish a message (`{ subject, data }`)                                  |
+| `/publish-burst`                  | POST   | Publish without flushing (`{ subject, count, size }`)                    |
 | `/publish-with-reply`             | POST   | Publish with explicit reply subject (`{ subject, reply, data }`)         |
 | `/publish-with-headers`           | POST   | Publish with headers (`{ subject, data, headers }`)                      |
 | `/request`                        | POST   | Request/reply (`{ subject, data, timeout_ms? }`)                         |
@@ -80,6 +86,7 @@ The test worker (`test-worker/`) is a minimal Cloudflare Worker that exposes HTT
 | --------------------------- | ------------------------------------------------------------------------- |
 | `smoke.test.ts`             | NATS connectivity, worker health                                          |
 | `connection.test.ts`        | Server info, flush                                                        |
+| `tcp.test.ts`               | TLS negotiation and connection failures over TCP, against a fake server   |
 | `pubsub.test.ts`            | Worker publishes, test-side subscribes and verifies                       |
 | `publish-reply.test.ts`     | Publish with explicit reply subject                                       |
 | `headers.test.ts`           | Publish/receive with NATS headers (HPUB/HMSG)                             |
@@ -91,11 +98,12 @@ The test worker (`test-worker/`) is a minimal Cloudflare Worker that exposes HTT
 
 ## Environment variables
 
-| Variable      | Default               | Description                             |
-| ------------- | --------------------- | --------------------------------------- |
-| `NATS_URL`    | `localhost:4222`      | NATS TCP address (for test-side client) |
-| `NATS_WS_URL` | `ws://localhost:8443` | NATS WebSocket address (for worker)     |
-| `NATS_TOKEN`  | `dev-nats-token`      | Auth token                              |
+| Variable       | Default                | Description                             |
+| -------------- | ---------------------- | --------------------------------------- |
+| `NATS_URL`     | `localhost:4222`       | NATS TCP address (for test-side client) |
+| `NATS_WS_URL`  | `ws://localhost:8443`  | NATS WebSocket address (for worker)     |
+| `NATS_TCP_URL` | `tcp://localhost:4222` | NATS TCP address (for worker)           |
+| `NATS_TOKEN`   | `dev-nats-token`       | Auth token                              |
 
 ## NATS server
 
@@ -106,3 +114,27 @@ Docker Compose runs a single NATS 2.11 node with:
 - **HTTP monitoring** on port 8222
 - **JetStream** enabled (persistent storage)
 - **Token auth** (`dev-nats-token` by default)
+
+## Benchmark
+
+`npm run bench` compares the transports by running batches of each operation inside the test worker. Set `WORKER_URL` to use a deployed test worker instead of Miniflare (see `bench.ts`).
+
+Medians of 9 rounds on an M3 Pro, with a native NATS 2.14 server on loopback using TLS for both transports:
+
+| Operation                     | `wss://`     | `tcp+tls://` | TCP vs WS |
+| ----------------------------- | ------------ | ------------ | --------- |
+| Connect                       | 700 µs       | 625 µs       | 1.1x      |
+| Ping round trip               | 41 µs        | 48 µs        | 0.8x      |
+| Request, 16B                  | 82 µs        | 88 µs        | 0.9x      |
+| Request, 16B, 50 in flight    | 51,000/s     | 208,000/s    | 4.1x      |
+| Publish 16B                   | 285,000/s    | 4,170,000/s  | 14.6x     |
+| Publish 1KB                   | 225,000/s    | 1,790,000/s  | 7.9x      |
+| Publish 64KB                  | 18,000/s     | 36,000/s     | 2.0x      |
+| Subscribe 16B                 | 2,670,000/s  | 2,740,000/s  | 1.0x      |
+| Subscribe 1KB                 | 746,000/s    | 909,000/s    | 1.2x      |
+| Subscribe 64KB                | 35,000/s     | 26,000/s     | 0.7x      |
+
+- Loopback has almost no latency, so this measures CPU cost. Over a 40 ms round trip, connecting took about 3 round trips in plaintext and 4 with TLS on both transports.
+- When bandwidth is the limit, the transports perform the same. This includes Docker Desktop, whose port proxy hides most of the difference from 1KB up. Point `NATS_URL`, `NATS_WS_URL` and `NATS_TCP_URL` at a native `nats-server` to avoid it.
+- Most of the gain on small publishes comes from batching, which only the TCP transport does. A WebSocket transport patched to batch the same way came within 15% on 16B publishes, but stayed about 2x slower at 1KB and 64KB.
+- The subscribe rows used a faster publisher than `bench.ts` does. At 16B its publisher tops out near 3.4M messages/s, close to what the worker can receive.

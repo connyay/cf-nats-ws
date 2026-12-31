@@ -34,6 +34,21 @@ describe("pub/sub", () => {
     expect(messages[0].string()).toBe("hello from worker");
   });
 
+  it("delivers everything published before the worker responds without flushing", async () => {
+    const subject = uniqueSubject("pub-burst");
+    const count = 40;
+
+    const collecting = collectMessages(nc, subject, count, 5000);
+    await sleep(100);
+
+    const res = await workerFetch("publish-burst", {
+      method: "POST",
+      body: { subject, count, size: 100_000 },
+    });
+    expect(res.status).toBe(200);
+    expect(await collecting).toHaveLength(count);
+  });
+
   it("worker publishes multiple messages in sequence", async () => {
     const subject = uniqueSubject("pub-multi");
     const count = 5;

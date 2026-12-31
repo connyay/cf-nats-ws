@@ -1,11 +1,12 @@
 # cf-nats-ws
 
-A Wasm-compatible NATS client built specifically for Cloudflare Workers environments, using WebSocket transport.
+A Wasm-compatible NATS client built specifically for Cloudflare Workers environments, over WebSocket or TCP.
 
 ## Features
 
 - **Wasm-first design** — Built for Cloudflare Workers, no tokio or OS dependencies
 - **WebSocket transport** — Connects to NATS servers via WebSocket protocol
+- **TCP transport** — Connects to the standard NATS port with [Workers TCP sockets](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/), including TLS
 - **Core NATS protocol** — PUB, SUB, request/reply patterns
 - **Headers support** — NATS 2.2+ message headers (HPUB/HMSG)
 - **Request timeouts** — Wasm-compatible timeout implementation
@@ -29,6 +30,22 @@ use cf_nats_ws::NatsClient;
 
 let client = NatsClient::connect("wss://demo.nats.io:8443").await?;
 ```
+
+### Connecting over TCP
+
+The URL scheme picks the transport. Everything after `connect` works the same.
+
+```rust
+// Always TLS: fails if the server doesn't offer it
+let client = NatsClient::connect("tcp+tls://nats.example.com:4222").await?;
+
+// Plaintext, upgraded to TLS if the server requires it
+let client = NatsClient::connect("tcp://nats.example.com:4222").await?;
+```
+
+TCP suits servers without a WebSocket listener and publish-heavy Workers. It combines everything published between awaits into one write, so publishing many small messages takes far less CPU than over a WebSocket, which sends a frame for each. Connecting takes the same number of network round trips either way, and receiving performs about the same. See the [benchmark](integration-tests/README.md#benchmark).
+
+For servers with `handshake_first` enabled, open the socket with `secureTransport: "on"` and pass it to `NatsClient::from_socket`.
 
 ### Publishing
 
@@ -137,7 +154,7 @@ Implements the [NATS client protocol](https://docs.nats.io/reference/reference-p
 - HPUB, HMSG (headers support)
 - Protocol v1 with headers and no_responders
 - Automatic PING/PONG handling
-- Streaming parser for partial WebSocket frames
+- Streaming parser for partial WebSocket frames and TCP segments
 
 ### Memory Management
 
@@ -155,8 +172,10 @@ Automatically converts between URL schemes:
 - `host:port` (no scheme) → `wss://host:port`
 - `ws://host:port` → used as-is
 - `wss://host:port` → used as-is
+- `tcp://host:port` → TCP, upgraded to TLS if the server requires it
+- `tcp+tls://host:port` → TCP, always TLS
 
-Every scheme maps to TLS (`wss://`); plaintext requires an explicit `ws://` URL.
+The port defaults to 4222 for the TCP schemes. Every scheme that maps to a WebSocket uses TLS (`wss://`); plaintext requires an explicit `ws://` or `tcp://` URL.
 
 ## Example: Cloudflare Worker
 
@@ -198,6 +217,7 @@ match client.request("subject", b"data").await {
 - No reconnection logic (designed for serverless, stateless workers)
 - No cluster failover (single connection only)
 - No NKey signature generation (auth_token, JWT, or user/pass only)
+- Deployed Workers can't open TCP sockets to Cloudflare IP ranges, `localhost`, or private IPs, so a server proxied by Cloudflare needs the WebSocket transport
 
 ## License
 

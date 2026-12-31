@@ -1,7 +1,7 @@
 use crate::error::{NatsError, Result};
 use crate::parser::{Op, Parser};
 use crate::protocol;
-use crate::transport::WsTransport;
+use crate::transport::{TcpTransport, Transport, WsTransport};
 use crate::types::{ClientOptions, ConnectInfo, Message, ServerInfo};
 use futures::channel::{mpsc, oneshot};
 use futures::{Stream, StreamExt};
@@ -11,7 +11,7 @@ use std::rc::Rc;
 use worker::{WebSocket, console_error, console_log, console_warn};
 
 pub struct NatsClient {
-    transport: Rc<WsTransport>,
+    transport: Rc<Transport>,
     server_info: Rc<RefCell<ServerInfo>>,
     subscriptions: Rc<RefCell<HashMap<u64, mpsc::UnboundedSender<Message>>>>,
     next_sid: Rc<RefCell<u64>>,
@@ -29,8 +29,15 @@ impl NatsClient {
         Self::connect_with_options(url, ClientOptions::default()).await
     }
 
+    /// Connect using the transport named by the URL scheme: `tcp://` and
+    /// `tcp+tls://` use a raw TCP socket, everything else uses a WebSocket.
     pub async fn connect_with_options(url: &str, options: ClientOptions) -> Result<Self> {
         console_log!("NatsClient: Starting connection to {}", redact_url(url));
+
+        if url.starts_with("tcp://") || url.starts_with("tcp+tls://") {
+            let transport = TcpTransport::connect(url).await?;
+            return Self::from_transport(Transport::Tcp(transport), options).await;
+        }
 
         // Convert URL to WebSocket URL if needed. Everything except an
         // explicit ws:// maps to TLS — plaintext must be opted into.
@@ -51,7 +58,7 @@ impl NatsClient {
             redact_url(&ws_url)
         );
         let transport = WsTransport::connect(&ws_url).await?;
-        Self::from_transport(transport, options).await
+        Self::from_transport(Transport::WebSocket(transport), options).await
     }
 
     /// Connect NATS over an already-connected Workers WebSocket.
@@ -66,10 +73,24 @@ impl NatsClient {
     pub async fn from_websocket(ws: WebSocket, options: ClientOptions) -> Result<Self> {
         console_log!("NatsClient: Starting connection over supplied WebSocket");
         let transport = WsTransport::from_websocket(ws)?;
-        Self::from_transport(transport, options).await
+        Self::from_transport(Transport::WebSocket(transport), options).await
     }
 
-    async fn from_transport(transport: WsTransport, options: ClientOptions) -> Result<Self> {
+    /// Connect NATS over an already-connected Workers TCP socket.
+    ///
+    /// The socket is used as-is and never upgraded to TLS. Use this for
+    /// sockets obtained from a binding, or for servers with `handshake_first`
+    /// enabled (connect with `secureTransport: "on"`).
+    pub async fn from_socket(
+        socket: worker::worker_sys::Socket,
+        options: ClientOptions,
+    ) -> Result<Self> {
+        console_log!("NatsClient: Starting connection over supplied TCP socket");
+        let transport = TcpTransport::from_socket(socket)?;
+        Self::from_transport(Transport::Tcp(transport), options).await
+    }
+
+    async fn from_transport(transport: Transport, options: ClientOptions) -> Result<Self> {
         let mut parser = Parser::new();
 
         debug_log!("NatsClient: Waiting for INFO message");
@@ -90,7 +111,7 @@ impl NatsClient {
                 match op {
                     Op::Info(json) => {
                         debug_log!("NatsClient: Got INFO: {}", json);
-                        server_info = Some(serde_json::from_str::<ServerInfo>(&json)?);
+                        server_info = Some(ServerInfo::from_json(&json)?);
                     }
                     Op::Ping => transport.send(protocol::PONG)?,
                     Op::Err(e) => return Err(NatsError::Server(e)),
@@ -132,7 +153,7 @@ impl NatsClient {
                         Op::Pong => pong = true,
                         Op::Err(e) => return Err(NatsError::Server(e)),
                         Op::Ping => transport.send(protocol::PONG)?,
-                        Op::Info(json) => match serde_json::from_str::<ServerInfo>(&json) {
+                        Op::Info(json) => match ServerInfo::from_json(&json) {
                             Ok(info) => server_info = info,
                             Err(e) => {
                                 console_warn!("NatsClient: Failed to parse INFO update: {}", e);
@@ -198,7 +219,7 @@ impl NatsClient {
     }
 
     async fn process_messages(
-        transport: Rc<WsTransport>,
+        transport: Rc<Transport>,
         mut parser: Parser,
         subscriptions: Rc<RefCell<HashMap<u64, mpsc::UnboundedSender<Message>>>>,
         pongs: Rc<RefCell<VecDeque<oneshot::Sender<()>>>>,
@@ -255,7 +276,7 @@ impl NatsClient {
                         }
                         Op::Info(json) => {
                             debug_log!("NatsClient: Got async INFO update: {}", json);
-                            match serde_json::from_str::<ServerInfo>(&json) {
+                            match ServerInfo::from_json(&json) {
                                 Ok(new_info) => {
                                     *server_info.borrow_mut() = new_info;
                                     debug_log!("NatsClient: Server info updated");
@@ -526,7 +547,7 @@ impl NatsClient {
 
 impl Drop for NatsClient {
     fn drop(&mut self) {
-        // The message-processor task holds its own Rc<WsTransport> and is
+        // The message-processor task holds its own Rc<Transport> and is
         // parked in next_message() until the socket closes, so dropping the
         // client without closing would leave the socket and task alive
         // forever. Closing here unwinds both.
@@ -539,7 +560,7 @@ pub struct SubscriptionHandle {
     subject: String,
     queue: Option<String>,
     receiver: mpsc::UnboundedReceiver<Message>,
-    transport: Rc<WsTransport>,
+    transport: Rc<Transport>,
     subscriptions: Rc<RefCell<HashMap<u64, mpsc::UnboundedSender<Message>>>>,
     max_msgs: Option<u64>,
     msg_count: u64,
@@ -654,7 +675,7 @@ pub(crate) fn generate_inbox_id() -> String {
 
 /// Strip credentials from a URL for logging: drops the query string (tokens
 /// often ride there) and masks any userinfo in the authority.
-fn redact_url(url: &str) -> String {
+pub(crate) fn redact_url(url: &str) -> String {
     let base = url.split('?').next().unwrap_or(url);
     if let Some((scheme, rest)) = base.split_once("://") {
         let (authority, path) = match rest.split_once('/') {

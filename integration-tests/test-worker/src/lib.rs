@@ -6,6 +6,8 @@ use std::rc::Rc;
 use wasm_bindgen::JsValue;
 use worker::*;
 
+mod bench;
+
 async fn sleep_ms(ms: u32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         let global = js_sys::global();
@@ -19,9 +21,23 @@ async fn sleep_ms(ms: u32) {
 }
 
 #[derive(Deserialize)]
+struct ConnectRequest {
+    url: String,
+    #[serde(default)]
+    tls_first: bool,
+}
+
+#[derive(Deserialize)]
 struct PublishRequest {
     subject: String,
     data: String,
+}
+
+#[derive(Deserialize)]
+struct PublishBurstRequest {
+    subject: String,
+    count: usize,
+    size: usize,
 }
 
 #[derive(Deserialize)]
@@ -111,26 +127,40 @@ fn nats_err(e: impl std::fmt::Display) -> Error {
     Error::RustError(e.to_string())
 }
 
-async fn connect_nats(env: &Env) -> Result<NatsClient> {
-    let nats_url = env.var("NATS_URL")?.to_string();
-    let token = env.var("NATS_TOKEN").ok().map(|v| v.to_string());
-
-    let options = ClientOptions {
-        auth_token: token,
+fn client_options(env: &Env) -> ClientOptions {
+    ClientOptions {
+        auth_token: env.var("NATS_TOKEN").ok().map(|v| v.to_string()),
         ..Default::default()
-    };
+    }
+}
 
-    NatsClient::connect_with_options(&nats_url, options)
+async fn connect_nats(env: &Env) -> Result<NatsClient> {
+    connect_nats_url(env, &env.var("NATS_URL")?.to_string()).await
+}
+
+async fn connect_nats_url(env: &Env, url: &str) -> Result<NatsClient> {
+    NatsClient::connect_with_options(url, client_options(env))
         .await
         .map_err(|e| Error::RustError(format!("NATS connect: {e}")))
+}
+
+/// Open the socket ourselves with TLS from the first byte, then hand it to
+/// `NatsClient::from_socket`, as needed for servers with `handshake_first`.
+async fn connect_nats_tls_first(env: &Env, url: &str) -> Result<NatsClient> {
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &"secureTransport".into(), &"on".into())?;
+    let address = url.trim_start_matches("tcp://");
+    let socket = worker::worker_sys::connect(address.into(), options.into())?;
+    NatsClient::from_socket(socket, client_options(env))
+        .await
+        .map_err(|e| Error::RustError(format!("NATS connect over supplied socket: {e}")))
 }
 
 /// Establish the WebSocket ourselves via `fetch()` with an `Upgrade` header,
 /// then hand the socket to `NatsClient::from_websocket`. This mirrors how a
 /// socket obtained from a binding (e.g. a VPC Service) would be used.
 async fn connect_nats_via_fetch(env: &Env) -> Result<NatsClient> {
-    let nats_url = env.var("NATS_URL")?.to_string();
-    let token = env.var("NATS_TOKEN").ok().map(|v| v.to_string());
+    let nats_url = env.var("NATS_WS_URL")?.to_string();
 
     let http_url = if let Some(rest) = nats_url.strip_prefix("ws://") {
         format!("http://{rest}")
@@ -148,11 +178,7 @@ async fn connect_nats_via_fetch(env: &Env) -> Result<NatsClient> {
         Error::RustError(format!("fetch did not return a websocket (status {status})"))
     })?;
 
-    let options = ClientOptions {
-        auth_token: token,
-        ..Default::default()
-    };
-    NatsClient::from_websocket(ws, options)
+    NatsClient::from_websocket(ws, client_options(env))
         .await
         .map_err(|e| Error::RustError(format!("NATS connect over fetched websocket: {e}")))
 }
@@ -178,6 +204,19 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
     router
         .get("/health", |_, _| Response::ok("ok"))
+        .post_async("/bench/:scenario", bench::run)
+        .post_async("/connect", |mut req, ctx| async move {
+            let body: ConnectRequest = req.json().await?;
+            let connected = if body.tls_first {
+                connect_nats_tls_first(&ctx.env, &body.url).await
+            } else {
+                connect_nats_url(&ctx.env, &body.url).await
+            };
+            match connected {
+                Ok(client) => Response::ok(client.server_info().server_id),
+                Err(e) => Response::error(e.to_string(), 502),
+            }
+        })
         // --- Core publish ---
         .post_async("/publish", |mut req, ctx| async move {
             let body: PublishRequest = req.json().await?;
@@ -185,6 +224,16 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             client
                 .publish(&body.subject, body.data.as_bytes())
                 .map_err(nats_err)?;
+            Response::ok("published")
+        })
+        // Responds without flushing, leaving more queued than a socket buffer holds
+        .post_async("/publish-burst", |mut req, ctx| async move {
+            let body: PublishBurstRequest = req.json().await?;
+            let client = connect_nats(&ctx.env).await?;
+            let payload = vec![b'x'; body.size];
+            for _ in 0..body.count {
+                client.publish(&body.subject, &payload).map_err(nats_err)?;
+            }
             Response::ok("published")
         })
         .post_async("/publish-with-reply", |mut req, ctx| async move {

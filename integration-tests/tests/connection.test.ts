@@ -10,7 +10,7 @@ describe("connection", () => {
     expect(info.server_id).toBeDefined();
     expect(info.server_id.length).toBeGreaterThan(0);
     expect(info.version).toBeDefined();
-    expect(info.port).toBe(8443); // WebSocket port
+    expect(info.port).toBe(process.env.NATS_TRANSPORT === "tcp" ? 4222 : 8443);
     expect(info.max_payload).toBeGreaterThan(0);
     expect(info.proto).toBeGreaterThanOrEqual(1);
     expect(info.headers).toBe(true);

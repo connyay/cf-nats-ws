@@ -31,6 +31,15 @@ pub struct ServerInfo {
     pub tls_available: Option<bool>,
 }
 
+impl ServerInfo {
+    /// Never inlined: the derived decoder is large, and each inlined copy adds
+    /// kilobytes to the Wasm binary.
+    #[inline(never)]
+    pub(crate) fn from_json(json: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(json)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Message {
     pub subject: String,

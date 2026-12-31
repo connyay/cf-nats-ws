@@ -7,5 +7,10 @@ export default defineConfig({
     pool: "forks",
     fileParallelism: false,
     isolate: false,
+    // Run every suite once per transport.
+    projects: ["ws", "tcp"].map((transport) => ({
+      extends: true,
+      test: { name: transport, env: { NATS_TRANSPORT: transport } },
+    })),
   },
 });
